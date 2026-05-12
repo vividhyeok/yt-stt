@@ -95,11 +95,12 @@ func SaveOutputs(baseDir string, payload OutputPayload) (SaveResult, error) {
 	return savePlainTextNote(baseDir, payload)
 }
 
-func savePlainTextNote(baseDir string, payload OutputPayload) (SaveResult, error) {
-	channel := sanitizePathSegment(payload.Metadata.Channel, 36)
-	title := sanitizePathSegment(payload.Metadata.Title, 60)
-	videoID := sanitizePathSegment(payload.Metadata.VideoID, 16)
-	noteBase := strings.TrimSpace(fmt.Sprintf("%s (%s)", title, videoID))
+// resolveOutputPath builds the output directory and note file name from metadata.
+func resolveOutputPath(baseDir string, meta VideoMetadata, ext string) (resultDir, notePath, noteBase string, err error) {
+	channel := sanitizePathSegment(meta.Channel, 36)
+	title := sanitizePathSegment(meta.Title, 60)
+	videoID := sanitizePathSegment(meta.VideoID, 16)
+	noteBase = strings.TrimSpace(fmt.Sprintf("%s (%s)", title, videoID))
 	if len([]rune(noteBase)) > 90 {
 		noteBase = strings.TrimSpace(string([]rune(noteBase)[:90]))
 		noteBase = strings.TrimRight(noteBase, ".")
@@ -108,142 +109,36 @@ func savePlainTextNote(baseDir string, payload OutputPayload) (SaveResult, error
 		noteBase = "untitled"
 	}
 
-	resultDir := filepath.Join(baseDir, channel)
-	if err := os.MkdirAll(resultDir, 0o755); err != nil {
-		return SaveResult{}, fmt.Errorf("결과 폴더 생성 실패: %w", err)
+	resultDir = filepath.Join(baseDir, channel)
+	if mkErr := os.MkdirAll(resultDir, 0o755); mkErr != nil {
+		return "", "", "", fmt.Errorf("결과 폴더 생성 실패: %w", mkErr)
 	}
+	notePath = filepath.Join(resultDir, noteBase+"."+ext)
+	return resultDir, notePath, noteBase, nil
+}
 
-	notePath := filepath.Join(resultDir, noteBase+".txt")
+func savePlainTextNote(baseDir string, payload OutputPayload) (SaveResult, error) {
+	resultDir, notePath, noteBase, err := resolveOutputPath(baseDir, payload.Metadata, "txt")
+	if err != nil {
+		return SaveResult{}, err
+	}
 	body := buildPlainTextNote(payload, noteBase)
 	if err := os.WriteFile(notePath, []byte(body), 0o644); err != nil {
 		return SaveResult{}, fmt.Errorf("txt 저장 실패: %w", err)
 	}
-
-	return SaveResult{
-		ResultDir:      resultDir,
-		TranscriptPath: notePath,
-		MetadataPath:   "",
-	}, nil
+	return SaveResult{ResultDir: resultDir, TranscriptPath: notePath}, nil
 }
 
 func saveObsidianMarkdown(baseDir string, payload OutputPayload) (SaveResult, error) {
-	channel := sanitizePathSegment(payload.Metadata.Channel, 36)
-	title := sanitizePathSegment(payload.Metadata.Title, 60)
-	videoID := sanitizePathSegment(payload.Metadata.VideoID, 16)
-	noteBase := strings.TrimSpace(fmt.Sprintf("%s (%s)", title, videoID))
-	if len([]rune(noteBase)) > 90 {
-		noteBase = strings.TrimSpace(string([]rune(noteBase)[:90]))
-		noteBase = strings.TrimRight(noteBase, ".")
+	resultDir, notePath, noteBase, err := resolveOutputPath(baseDir, payload.Metadata, "md")
+	if err != nil {
+		return SaveResult{}, err
 	}
-	if noteBase == "" {
-		noteBase = "untitled"
-	}
-
-	resultDir := filepath.Join(baseDir, channel)
-	if err := os.MkdirAll(resultDir, 0o755); err != nil {
-		return SaveResult{}, fmt.Errorf("결과 폴더 생성 실패: %w", err)
-	}
-
-	notePath := filepath.Join(resultDir, noteBase+".md")
 	body := buildObsidianMarkdown(payload, noteBase)
 	if err := os.WriteFile(notePath, []byte(body), 0o644); err != nil {
 		return SaveResult{}, fmt.Errorf("obsidian md 저장 실패: %w", err)
 	}
-
-	return SaveResult{
-		ResultDir:      resultDir,
-		TranscriptPath: notePath,
-		MetadataPath:   "",
-	}, nil
-}
-
-func createResultDir(baseDir, channelRaw, titleRaw, videoIDRaw string) (string, error) {
-	channel := sanitizePathSegment(channelRaw, 36)
-	videoID := sanitizePathSegment(videoIDRaw, 16)
-	titleLimits := []int{60, 44, 32, 20}
-
-	for _, titleLimit := range titleLimits {
-		title := sanitizePathSegment(titleRaw, titleLimit)
-		folderName := strings.TrimSpace(fmt.Sprintf("%s (%s)", title, videoID))
-		folderName = strings.TrimRight(folderName, ".")
-		if len([]rune(folderName)) > 90 {
-			folderName = strings.TrimSpace(string([]rune(folderName)[:90]))
-			folderName = strings.TrimRight(folderName, ".")
-		}
-		if folderName == "" {
-			folderName = "untitled"
-		}
-
-		dir := filepath.Join(baseDir, channel, folderName)
-		if err := os.MkdirAll(dir, 0o755); err == nil {
-			return dir, nil
-		} else if !isPathTooLongError(err) {
-			return "", fmt.Errorf("결과 폴더 생성 실패: %w", err)
-		}
-	}
-
-	return "", fmt.Errorf("결과 경로가 너무 깁니다 (저장 폴더를 더 짧게 설정하세요)")
-}
-
-func buildTranscript(payload OutputPayload, format string) string {
-	var b strings.Builder
-	meta := payload.Metadata
-	if format == "MD" {
-		b.WriteString("# Transcript\n\n")
-		b.WriteString("- Title: " + meta.Title + "\n")
-		b.WriteString("- Channel: " + meta.Channel + "\n")
-		b.WriteString("- Duration: " + FormatHHMMSS(meta.DurationSec) + "\n")
-		b.WriteString("- URL: " + meta.URL + "\n")
-		b.WriteString(fmt.Sprintf("- Timeline: every %d sentences (estimated)\n\n", payload.SentenceEvery))
-	} else {
-		b.WriteString("Title: " + meta.Title + "\n")
-		b.WriteString("Channel: " + meta.Channel + "\n")
-		b.WriteString("Duration: " + FormatHHMMSS(meta.DurationSec) + "\n")
-		b.WriteString("URL: " + meta.URL + "\n")
-		b.WriteString(fmt.Sprintf("Timeline: every %d sentences (estimated)\n\n", payload.SentenceEvery))
-	}
-
-	if len(payload.Entries) == 0 {
-		b.WriteString("(전사 결과 없음)\n")
-		return b.String()
-	}
-
-	for i := 0; i < len(payload.Entries); i += payload.SentenceEvery {
-		stamp := "[" + FormatHHMMSS(payload.Entries[i].StartSec) + "]"
-		if format == "MD" {
-			b.WriteString("## " + stamp + "\n")
-		} else {
-			b.WriteString(stamp + "\n")
-		}
-
-		upper := i + payload.SentenceEvery
-		if upper > len(payload.Entries) {
-			upper = len(payload.Entries)
-		}
-		for j := i; j < upper; j++ {
-			b.WriteString(fmt.Sprintf("%d) %s\n", j+1, payload.Entries[j].Text))
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
-func buildMetadataText(payload OutputPayload) string {
-	meta := payload.Metadata
-	est := payload.Estimate
-	rate := payload.ExchangeRateKRW
-	if rate <= 0 {
-		rate = DefaultExchangeRateKRW
-	}
-	var b strings.Builder
-	b.WriteString("Title: " + meta.Title + "\n")
-	b.WriteString("Channel: " + meta.Channel + "\n")
-	b.WriteString("Duration: " + FormatHHMMSS(meta.DurationSec) + "\n")
-	b.WriteString("URL: " + meta.URL + "\n")
-	b.WriteString("VideoID: " + meta.VideoID + "\n")
-	b.WriteString("Model: " + TranscribeModel + "\n")
-	b.WriteString(fmt.Sprintf("EstimatedCost: %d KRW (%.3f USD, %d min, rate %.2f KRW/USD)\n", est.KRW, est.USD, est.Minutes, rate))
-	return b.String()
+	return SaveResult{ResultDir: resultDir, TranscriptPath: notePath}, nil
 }
 
 func buildObsidianMarkdown(payload OutputPayload, noteTitle string) string {

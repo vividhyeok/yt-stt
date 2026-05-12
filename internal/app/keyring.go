@@ -38,10 +38,8 @@ func LoadAPIKey() (string, error) {
 	if ferr == nil && fallback != "" {
 		return fallback, nil
 	}
-	if err != nil {
-		return "", err
-	}
-	return "", ferr
+	// Both methods failed — return empty so user can re-enter in settings.
+	return "", nil
 }
 
 func saveFallbackEncrypted(plain string) error {
@@ -92,18 +90,21 @@ func loadFallbackEncrypted() (string, error) {
 	cipherText := blob[gcm.NonceSize():]
 	plain, err := gcm.Open(nil, nonce, cipherText, nil)
 	if err != nil {
-		return "", err
+		// Decryption failed — likely different machine. Return empty gracefully.
+		return "", nil
 	}
 	return string(plain), nil
 }
 
+// deriveFallbackKey uses a fixed salt and the current username only,
+// so the key survives hostname changes and machine migrations.
 func deriveFallbackKey() []byte {
 	u, _ := user.Current()
-	host, _ := os.Hostname()
-	source := "ytstt|" + host
+	source := "ytstt-fallback-key-v2"
 	if u != nil {
-		source += "|" + u.Username + "|" + u.Uid
+		source += "|" + u.Username
 	}
 	sum := sha256.Sum256([]byte(source))
 	return sum[:]
 }
+

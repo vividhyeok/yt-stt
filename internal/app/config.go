@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	DefaultOutputFormat      = "TXT"
+	DefaultOutputFormat      = "MD"
 	DefaultTimelineEvery     = 5
 	DefaultChargeThreshold   = 500
 	DefaultExchangeRateKRW   = 1400.0

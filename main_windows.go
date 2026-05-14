@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 	"ytstt/internal/app"
@@ -16,7 +17,6 @@ import (
 )
 
 const (
-	// Tune these values to quickly resize the compact main window.
 	mainWindowWidth     = 300
 	mainWindowHeight    = 132
 	mainWindowMinWidth  = 250
@@ -31,6 +31,7 @@ type MainApp struct {
 	settingsBtn *walk.PushButton
 	pasteBtn    *walk.PushButton
 	startBtn    *walk.PushButton
+	helpBtn     *walk.PushButton
 	statusLbl   *walk.Label
 
 	running     bool
@@ -88,6 +89,11 @@ func (m *MainApp) run() error {
 						Text:      "시작",
 						OnClicked: m.startWorkflow,
 					},
+					PushButton{
+						AssignTo:  &m.helpBtn,
+						Text:      "도움말",
+						OnClicked: m.showHelp,
+					},
 				},
 			},
 		},
@@ -99,12 +105,106 @@ func (m *MainApp) run() error {
 	m.applyCompactTopMostPosition()
 	m.startTopMostKeeper()
 
+	// Check dependencies on startup and show guidance if missing.
+	m.checkDependenciesOnStartup()
+
 	m.mw.Run()
 	return nil
 }
 
+// checkDependenciesOnStartup checks for yt-dlp and ffmpeg and shows an info dialog if missing.
+func (m *MainApp) checkDependenciesOnStartup() {
+	var missing []string
+	if _, err := exec.LookPath("yt-dlp"); err != nil {
+		missing = append(missing, "yt-dlp")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		missing = append(missing, "ffmpeg")
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	msg := "이 앱을 사용하려면 아래 프로그램이 필요합니다:\n\n"
+	for _, name := range missing {
+		msg += "  ❌ " + name + " — 설치되지 않음\n"
+	}
+	msg += "\n설치 방법 (PowerShell):\n"
+	if contains(missing, "yt-dlp") {
+		msg += "  winget install yt-dlp.yt-dlp\n"
+	}
+	if contains(missing, "ffmpeg") {
+		msg += "  winget install Gyan.FFmpeg\n"
+	}
+	msg += "\n설치 후 터미널을 재시작하고 앱을 다시 실행하세요.\n"
+	msg += "자세한 내용은 '도움말' 버튼을 참고하세요."
+
+	walk.MsgBox(m.mw, "필수 프로그램 안내", msg, walk.MsgBoxIconInformation)
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// showHelp displays the help dialog with setup instructions.
+func (m *MainApp) showHelp() {
+	m.stopTopMostKeeper()
+	defer func() {
+		m.forceTopMost()
+		m.startTopMostKeeper()
+	}()
+
+	// Check current dependency status.
+	ytdlpStatus := "✅ 설치됨"
+	if _, err := exec.LookPath("yt-dlp"); err != nil {
+		ytdlpStatus = "❌ 미설치"
+	}
+	ffmpegStatus := "✅ 설치됨"
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		ffmpegStatus = "❌ 미설치"
+	}
+	apiKeyStatus := "✅ 설정됨"
+	if key, _ := app.LoadAPIKey(); strings.TrimSpace(key) == "" {
+		apiKeyStatus = "❌ 미설정"
+	}
+	outputDirStatus := "✅ 설정됨"
+	if strings.TrimSpace(m.cfg.OutputDir) == "" {
+		outputDirStatus = "❌ 미설정"
+	}
+
+	helpText := "━━ 현재 상태 ━━\n\n" +
+		"  yt-dlp:       " + ytdlpStatus + "\n" +
+		"  ffmpeg:       " + ffmpegStatus + "\n" +
+		"  API 키:       " + apiKeyStatus + "\n" +
+		"  저장 폴더:    " + outputDirStatus + "\n\n" +
+		"━━ 시작 전 준비 ━━\n\n" +
+		"  1. OpenAI API 키\n" +
+		"     → 설정 버튼에서 입력\n\n" +
+		"  2. yt-dlp 설치\n" +
+		"     → winget install yt-dlp.yt-dlp\n\n" +
+		"  3. ffmpeg 설치\n" +
+		"     → winget install Gyan.FFmpeg\n\n" +
+		"  ※ 설치 후 터미널 재시작 필요\n\n" +
+		"━━ 사용 방법 ━━\n\n" +
+		"  1. '설정'에서 API 키 + 저장 폴더 설정\n" +
+		"  2. 유튜브 링크 입력 (또는 '붙여넣기')\n" +
+		"  3. '시작' 클릭\n" +
+		"  4. 비용 확인 후 진행/취소\n\n" +
+		"━━ 고급 설정 (환경변수) ━━\n\n" +
+		"  YTSTT_YTDLP_PATH    yt-dlp 경로 직접 지정\n" +
+		"  YTSTT_COOKIES_FILE  cookies.txt 경로 지정\n\n" +
+		"━━ STT 모델 ━━\n\n" +
+		"  " + app.TranscribeModel + " ($0.003/분)"
+
+	walk.MsgBox(m.mw, "YT STT 도움말", helpText, walk.MsgBoxIconInformation)
+}
+
 func (m *MainApp) openSettings() {
-	// Avoid topmost z-order toggling while interacting with settings controls.
 	m.stopTopMostKeeper()
 	defer func() {
 		m.forceTopMost()
@@ -241,16 +341,16 @@ func (m *MainApp) runPipeline(url string, apiKey string, cfg app.Config) {
 	}
 
 	m.setStatus("파일 저장 중...")
-	saved, err := app.SaveOutputs(cfg.OutputDir, payload)
+	_, err = app.SaveOutputs(cfg.OutputDir, payload)
 	if err != nil {
 		m.setStatus("오류: " + err.Error())
 		return
 	}
 
-	if cfg.OpenFolderOnComplete {
-		_ = app.OpenFolder(saved.ResultDir)
-	}
-	m.setStatus("완료: 저장됨")
+	//	if cfg.OpenFolderOnComplete {
+	//		_ = app.OpenFolder(saved.ResultDir)
+	//	}
+	m.setStatus("완료!")
 }
 
 func (m *MainApp) askChargeConfirm(meta app.VideoMetadata, est app.CostEstimate, exchangeRate float64) bool {
@@ -346,7 +446,6 @@ func (m *MainApp) forceTopMost() {
 	if h == 0 {
 		return
 	}
-	// Reset Z-order then set topmost again for environments where topmost gets dropped.
 	win.SetWindowPos(
 		h,
 		win.HWND_NOTOPMOST,

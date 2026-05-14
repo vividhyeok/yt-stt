@@ -39,7 +39,7 @@ type AudioChunk struct {
 var autoCookieBrowsers = []string{"chrome", "edge", "firefox", "brave"}
 
 const (
-	autoExtractorArgs = "youtube:player_client=android_vr,web_safari,web"
+	autoExtractorArgs = "youtube:player_client=android,ios,android_vr,web_safari,web,tv"
 	autoImpersonate   = "chrome"
 )
 
@@ -50,6 +50,55 @@ type ytRunOptions struct {
 	ExtractorArgs     string
 }
 
+// withBotBypassRetry runs fn once with default options.
+// If the initial attempt fails with a likely bot-check error, it retries
+// with each option from buildBotBypassOptions until one succeeds.
+func withBotBypassRetry[T any](fn func(opt ytRunOptions) (T, string, error)) (T, error) {
+	result, rawErr, err := fn(ytRunOptions{})
+	if err == nil {
+		return result, nil
+	}
+	if !isLikelyBotCheck(rawErr) {
+		return result, err
+	}
+	lastErr := err
+	for _, opt := range buildBotBypassOptions() {
+		result, _, retryErr := fn(opt)
+		if retryErr == nil {
+			return result, nil
+		}
+		lastErr = retryErr
+	}
+
+	// 모든 우회 시도 실패 시, yt-dlp 업데이트 시도
+	if exe, rErr := resolveYTDLPBinary(); rErr == nil {
+		if uErr := updateYTDLP(exe); uErr == nil {
+			// 업데이트 성공 시, 기본 옵션으로 재시도
+			result, _, retryErr := fn(ytRunOptions{})
+			if retryErr == nil {
+				return result, nil
+			}
+			// 업데이트 후 안드로이드 클라이언트로 재시도
+			result, _, retryErr = fn(ytRunOptions{
+				ExtractorArgs: autoExtractorArgs,
+				Impersonate:   autoImpersonate,
+			})
+			if retryErr == nil {
+				return result, nil
+			}
+		}
+	}
+
+	var zero T
+	return zero, fmt.Errorf("%w (자동 우회 실패: yt-dlp 업데이트/쿠키파일 확인 필요)", lastErr)
+}
+
+func updateYTDLP(path string) error {
+	cmd := exec.Command(path, "-U")
+	hideWindow(cmd)
+	return cmd.Run()
+}
+
 func FetchMetadata(url string) (VideoMetadata, error) {
 	if strings.TrimSpace(url) == "" {
 		return VideoMetadata{}, errors.New("링크가 비어 있습니다")
@@ -58,23 +107,22 @@ func FetchMetadata(url string) (VideoMetadata, error) {
 	if err != nil {
 		return VideoMetadata{}, err
 	}
+	return withBotBypassRetry(func(opt ytRunOptions) (VideoMetadata, string, error) {
+		return fetchMetadataOnce(ytdlp, url, opt)
+	})
+}
 
-	meta, rawErr, err := fetchMetadataOnce(ytdlp, url, ytRunOptions{})
-	if err == nil {
-		return meta, nil
+func DownloadAudio(url string, tempDir string) (string, error) {
+	ytdlp, err := resolveYTDLPBinary()
+	if err != nil {
+		return "", err
 	}
-	if isLikelyBotCheck(rawErr) {
-		lastErr := err
-		for _, opt := range buildBotBypassOptions() {
-			meta, _, retryErr := fetchMetadataOnce(ytdlp, url, opt)
-			if retryErr == nil {
-				return meta, nil
-			}
-			lastErr = retryErr
-		}
-		return VideoMetadata{}, fmt.Errorf("%w (자동 우회 실패: yt-dlp 업데이트/쿠키파일 확인 필요)", lastErr)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return "", errors.New("ffmpeg 없음 (설치/동봉 필요)")
 	}
-	return VideoMetadata{}, err
+	return withBotBypassRetry(func(opt ytRunOptions) (string, string, error) {
+		return downloadAudioOnce(ytdlp, url, tempDir, opt)
+	})
 }
 
 func fetchMetadataOnce(ytdlp string, url string, opt ytRunOptions) (VideoMetadata, string, error) {
@@ -87,6 +135,7 @@ func fetchMetadataOnce(ytdlp string, url string, opt ytRunOptions) (VideoMetadat
 	var stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
+	hideWindow(cmd)
 	if err := cmd.Run(); err != nil {
 		return VideoMetadata{}, stderr.String(), fmt.Errorf("메타데이터 실패: %s", normalizeYTError(stderr.String(), err))
 	}
@@ -116,33 +165,6 @@ func fetchMetadataOnce(ytdlp string, url string, opt ytRunOptions) (VideoMetadat
 	}, "", nil
 }
 
-func DownloadAudio(url string, tempDir string) (string, error) {
-	ytdlp, err := resolveYTDLPBinary()
-	if err != nil {
-		return "", err
-	}
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		return "", errors.New("ffmpeg 없음 (설치/동봉 필요)")
-	}
-
-	audioPath, rawErr, err := downloadAudioOnce(ytdlp, url, tempDir, ytRunOptions{})
-	if err == nil {
-		return audioPath, nil
-	}
-	if isLikelyBotCheck(rawErr) {
-		lastErr := err
-		for _, opt := range buildBotBypassOptions() {
-			audioPath, _, retryErr := downloadAudioOnce(ytdlp, url, tempDir, opt)
-			if retryErr == nil {
-				return audioPath, nil
-			}
-			lastErr = retryErr
-		}
-		return "", fmt.Errorf("%w (자동 우회 실패: yt-dlp 업데이트/쿠키파일 확인 필요)", lastErr)
-	}
-	return "", err
-}
-
 func downloadAudioOnce(ytdlp string, url string, tempDir string, opt ytRunOptions) (string, string, error) {
 	outputTemplate := filepath.Join(tempDir, "audio.%(ext)s")
 	args := []string{
@@ -157,6 +179,7 @@ func downloadAudioOnce(ytdlp string, url string, tempDir string, opt ytRunOption
 	cmd := exec.Command(ytdlp, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	hideWindow(cmd)
 	if err := cmd.Run(); err != nil {
 		return "", stderr.String(), fmt.Errorf("오디오 추출 실패: %s", normalizeYTError(stderr.String(), err))
 	}
@@ -202,6 +225,7 @@ func SplitAudioIntoChunks(audioPath string, tempDir string, totalDurationSec int
 		pattern,
 	)
 	var stderr bytes.Buffer
+	hideWindow(cmd)
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("오디오 분할 실패: %s", strings.TrimSpace(stderr.String()))
@@ -275,7 +299,9 @@ func isLikelyBotCheck(raw string) bool {
 		strings.Contains(lower, "sign in to confirm") ||
 		strings.Contains(lower, "use --cookies-from-browser") ||
 		strings.Contains(lower, "cookies are needed") ||
-		strings.Contains(lower, "cookies")
+		strings.Contains(lower, "cookies") ||
+		strings.Contains(lower, "403") ||
+		strings.Contains(lower, "forbidden")
 }
 
 func ytRunArgs(opt ytRunOptions) []string {
@@ -373,6 +399,7 @@ func dedupeYtRunOptions(in []ytRunOptions) []ytRunOptions {
 }
 
 func resolveYTDLPBinary() (string, error) {
+	// Explicit override via env var.
 	if p := strings.TrimSpace(os.Getenv("YTSTT_YTDLP_PATH")); p != "" {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p, nil
@@ -380,20 +407,63 @@ func resolveYTDLPBinary() (string, error) {
 		return "", errors.New("YTSTT_YTDLP_PATH 경로의 yt-dlp를 찾을 수 없습니다")
 	}
 
+	// Collect all candidates.
+	var candidates []string
+
+	// 1. Same directory as this executable (bundled).
 	if exe, err := os.Executable(); err == nil {
 		base := filepath.Dir(exe)
 		for _, name := range []string{"yt-dlp.exe", "yt-dlp"} {
 			candidate := filepath.Join(base, name)
 			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-				return candidate, nil
+				return candidate, nil // bundled version always wins
 			}
 		}
 	}
 
-	if p, err := exec.LookPath("yt-dlp"); err == nil {
-		return p, nil
+	// 2. All yt-dlp entries visible via PATH.
+	if paths, err := exec.LookPath("yt-dlp"); err == nil {
+		candidates = append(candidates, paths)
 	}
-	return "", errors.New("yt-dlp 없음 (설치/경로 확인 필요)")
+	// exec.LookPath returns only the first match; scan PATH manually to find all.
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		for _, name := range []string{"yt-dlp.exe", "yt-dlp"} {
+			p := filepath.Join(dir, name)
+			if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", errors.New("yt-dlp 없음 (설치/경로 확인 필요)")
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+
+	// Multiple candidates: pick the one with the newest version string.
+	best := candidates[0]
+	bestVer := ytdlpVersion(candidates[0])
+	for _, c := range candidates[1:] {
+		if ver := ytdlpVersion(c); ver > bestVer {
+			bestVer = ver
+			best = c
+		}
+	}
+	return best, nil
+}
+
+// ytdlpVersion returns the version string of a yt-dlp binary (e.g. "2026.03.03").
+// Returns "" on failure.
+func ytdlpVersion(path string) string {
+	cmd := exec.Command(path, "--version")
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func defaultString(v string, d string) string {
